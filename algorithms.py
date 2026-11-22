@@ -461,24 +461,58 @@ class PDFAnalyzer:
             "1": ("Whole Protein (All)", "protein"),
             "2": ("Main Chain (All BB)", "name BB and protein"),
             "3": ("Side Chain (All SC)", "not name BB and protein"), 
-            "4": ("Water", "resname W")
+            "4": ("Water", "name W SW TW SOL HOH")  
         }
+        
         protein_atoms = self.u.select_atoms("protein")
-        res_name_pairs = list(dict.fromkeys(zip(protein_atoms.resnames, protein_atoms.names)))
-        idx = 5
-        for res, name in res_name_pairs:
-            options[str(idx)] = (f"Atom {name} of Residue {res}", f"resname {res} and name {name}")
-            idx += 1
+        protein_res = protein_atoms.residues
+        num_mols = len(protein_res) // self.n_pep
+        
+        # Automatically identify unique peptide sequences in the system
+        unique_peptides = {}
+        for i in range(num_mols):
+            start_idx = i * self.n_pep
+            mol_res = protein_res[start_idx : start_idx + self.n_pep]
+            seq = tuple(mol_res.resnames)
+            if seq not in unique_peptides:
+                unique_peptides[seq] = []
+            unique_peptides[seq].append(start_idx)
             
+        idx = 5
+        for seq, start_indices in unique_peptides.items():
+            seq_str = "-".join(seq)
+            
+            # Iterate through each residue in the sequence (Position 1, 2, 3...)
+            for pos_idx, resname in enumerate(seq):
+                pos = pos_idx + 1 # 1-indexed position (1, 2, 3...)
+                
+                # Get list of atoms in this residue 
+                # (Only need the first molecule of this sequence as a template)
+                sample_start_idx = start_indices[0]
+                sample_res = protein_res[sample_start_idx + pos_idx]
+                atom_names = list(dict.fromkeys(sample_res.atoms.names))
+                
+                # Generate menu options for each specific atom
+                for atom_name in atom_names:
+                    pos_resindices = [start + pos_idx for start in start_indices]
+                    pos_residx_str = " ".join(map(str, pos_resindices))
+                    
+                    options[str(idx)] = (
+                        f"Atom {atom_name} of Residue {resname} (Position {pos} of {seq_str})", 
+                        f"resindex {pos_residx_str} and name {atom_name}"
+                    )
+                    idx += 1
+
         print("\n--- SELECT INTERACTION GROUPS FOR ANALYSIS ---")
-        for key, (desc, sel) in options.items(): print(f"[{key}] {desc}")
+        for key, (desc, sel) in options.items(): 
+            print(f"[{key}] {desc}")
             
         def process_input(user_input):
             parts = user_input.strip().split()
             if not parts: return None, None
             if all(p in options for p in parts):
                 if len(parts) == 1: return options[parts[0]][0], options[parts[0]][1]
-                else: return "Combined(" + " + ".join([options[p][0].replace("Atom ", "") for p in parts]) + ")", " or ".join([f"({options[p][1]})" for p in parts])
+                else: return "Combined", " or ".join([f"({options[p][1]})" for p in parts])
             else: return "Custom", user_input.strip()
 
         while True:
@@ -498,7 +532,7 @@ class PDFAnalyzer:
             print("Invalid selection. Please try again.")
             
         return sel_a_str, sel_b_str, sel_a_desc, sel_b_desc
-
+        
     def calculate_metric(self, sel_a_str, sel_b_str, mode='contact', b=0.0, e=-1.0, dt=0.0):
         group_a = self.u.select_atoms(sel_a_str)
         group_b = self.u.select_atoms(sel_b_str)
