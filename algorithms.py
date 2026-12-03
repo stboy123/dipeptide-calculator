@@ -112,6 +112,85 @@ def _fes_worker_task(task_args):
                 angle_list.append(angle)
 
     return dist_list, angle_list
+def _imsd_worker_task(task_args):
+    gro_file, xtc_file, select_str, cutoff_space, n_pep, frame_indices, masses_arr = task_args
+    import warnings
+    warnings.filterwarnings('ignore')
+
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+
+    u = mda.Universe(gro_file, xtc_file)
+    u.atoms.masses = masses_arr
+
+    peptide_group = u.select_atoms(select_str)
+    residues = peptide_group.residues
+    num_residues = len(residues)
+    num_mols = num_residues // n_pep
+    resindex_to_idx = {res.resindex: i for i, res in enumerate(residues)}
+
+    cluster_calc = ClusteringAnalyzer(cutoff_space, n_pep)
+
+    all_pep_indices = peptide_group.atoms.indices
+    uniform_atoms = (len(all_pep_indices) % num_mols == 0)
+    if uniform_atoms:
+        n_atoms_per_mol = len(all_pep_indices) // num_mols
+        mol_masses_2d = peptide_group.atoms.masses.reshape(num_mols, n_atoms_per_mol)
+        mol_total_masses = np.sum(mol_masses_2d, axis=1, keepdims=True)
+    else:
+        mol_atom_slices = []
+        mol_masses_list = []
+        for m in range(num_mols):
+            m_atoms = residues[m * n_pep : (m + 1) * n_pep].atoms
+            mol_atom_slices.append(m_atoms.indices)
+            mol_masses_list.append(m_atoms.masses)
+
+    chunk_rel_coms = np.zeros((len(frame_indices), num_mols, 3), dtype=np.float64)
+    chunk_in_cluster = np.zeros((len(frame_indices), num_mols), dtype=bool)
+
+    for idx, frame in enumerate(frame_indices):
+        ts = u.trajectory[frame]
+        box_dims = u.dimensions[:3]
+
+        all_clusters, _ = cluster_calc.calculate(peptide_group, num_residues, resindex_to_idx, u.dimensions)
+        if not all_clusters:
+            continue
+
+        largest_c_res = max(all_clusters, key=len)
+        largest_c_mols = set(res_idx // n_pep for res_idx in largest_c_res)
+        for m in largest_c_mols:
+            chunk_in_cluster[idx, m] = True
+
+        largest_c_atom_indices = residues[largest_c_res].atoms.indices
+        pos_cluster = u.atoms.positions[largest_c_atom_indices] % box_dims
+        shifts = np.zeros(3)
+        for ax in range(3):
+            L = box_dims[ax]
+            coords = np.sort(pos_cluster[:, ax])
+            gaps = np.append(np.diff(coords), coords[0] + L - coords[-1])
+            split_point = coords[np.argmax(gaps)]
+            shifts[ax] = L - split_point - 0.001
+
+        unwrapped_all_pos = (u.atoms.positions + shifts) % box_dims
+
+        c_pos = unwrapped_all_pos[largest_c_atom_indices]
+        c_masses = u.atoms.masses[largest_c_atom_indices]
+        cluster_com = np.sum(c_pos * c_masses[:, None], axis=0) / np.sum(c_masses)
+
+        if uniform_atoms:
+            pep_pos_3d = unwrapped_all_pos[all_pep_indices].reshape(num_mols, n_atoms_per_mol, 3)
+            all_mol_coms = np.einsum('mij,mi->mj', pep_pos_3d, mol_masses_2d) / mol_total_masses
+        else:
+            all_mol_coms = np.zeros((num_mols, 3), dtype=np.float64)
+            for m in range(num_mols):
+                m_pos = unwrapped_all_pos[mol_atom_slices[m]]
+                m_mass = mol_masses_list[m]
+                all_mol_coms[m] = np.sum(m_pos * m_mass[:, None], axis=0) / np.sum(m_mass)
+
+        chunk_rel_coms[idx] = all_mol_coms - cluster_com
+
+    return chunk_rel_coms, chunk_in_cluster
 
 class GromacsProcessor:
     def __init__(self, custom_path='gmx'):
@@ -145,16 +224,15 @@ class GromacsProcessor:
 
     def process_ap_from_sasa(self, tpr_file, xtc_file, selection="Protein"):
         """
-        NEW FEATURE: Runs SASA, reads the output, calculates AP (SASA_0 / SASA_t),
+        Runs SASA, reads the output, calculates AP (SASA_0 / SASA_t),
         and returns the times and AP values. Does not interfere with other files.
         """
-        # 1. Tự động sinh file vdwradii.dat chuẩn của Martini 3 trước khi chạy
         martini_radii = (
-            "; Hat Normal (4 nguyen tu nang) - ban kinh ~0.24 nm\n"
+            "; Normal beads (4 heavy atoms) - radius ~0.24 nm\n"
             "BB   0.24\nQ1   0.24\nQ2   0.24\nQ3   0.24\nQ4   0.24\nQ5   0.24\nQa   0.24\nQd   0.24\n"
-            "; Hat Small (3 nguyen tu nang) - ban kinh ~0.21 nm\n"
+            "; Small beads (3 heavy atoms) - radius ~0.21 nm\n"
             "SC1  0.21\nSC2  0.21\nSC3  0.21\nSC4  0.21\nSC5  0.21\n"
-            "; Hat Tiny (2 nguyen tu nang) - ban kinh 0.17 nm\n"
+            "; Tiny beads (2 heavy atoms) - radius 0.17 nm\n"
             "TC1  0.17\nTC2  0.17\nTC3  0.17\nTC4  0.17\nTC5  0.17\n"
         )
         with open("vdwradii.dat", "w") as f:
@@ -168,7 +246,6 @@ class GromacsProcessor:
             result = subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if result.returncode != 0 or not os.path.exists(temp_sasa_xvg):
                 print("[-] Failed to calculate SASA for AP calculation.")
-                # Dọn dẹp file vdwradii nếu có lỗi
                 if os.path.exists("vdwradii.dat"): os.remove("vdwradii.dat")
                 return None
         except Exception as e:
@@ -176,7 +253,6 @@ class GromacsProcessor:
             if os.path.exists("vdwradii.dat"): os.remove("vdwradii.dat")
             return None
 
-        # Parse the temporary SASA file
         times = []
         sasa_values = []
         with open(temp_sasa_xvg, 'r') as f:
@@ -193,16 +269,14 @@ class GromacsProcessor:
             if os.path.exists("vdwradii.dat"): os.remove("vdwradii.dat")
             return None
 
-        # Calculate AP: SASA_initial / SASA_current
         sasa_0 = sasa_values[0]
         ap_values = []
         for s in sasa_values:
             if s > 0:
                 ap_values.append(sasa_0 / s)
             else:
-                ap_values.append(1.0) # Prevent division by zero fallback
+                ap_values.append(1.0)
 
-        # 2. Xóa các file tạm sau khi tính xong để trả lại môi trường sạch
         try:
             os.remove(temp_sasa_xvg)
             os.remove("vdwradii.dat")
@@ -230,9 +304,11 @@ class ClusteringAnalyzer:
         if len(pairs) > 0:
             mol_pairs = mol_ids[pairs]
             valid_pairs = mol_pairs[mol_pairs[:, 0] != mol_pairs[:, 1]]
-            for p1, p2 in valid_pairs:
-                adj_list[p1].add(p2)
-                adj_list[p2].add(p1)
+            if len(valid_pairs) > 0:
+                unique_mol_pairs = np.unique(np.sort(valid_pairs, axis=1), axis=0)
+                for p1, p2 in unique_mol_pairs:
+                    adj_list[p1].add(p2)
+                    adj_list[p2].add(p1) 
                 
         visited = set()
         clusters = []
@@ -261,6 +337,206 @@ class ClusteringAnalyzer:
 
 class LiquidityAnalyzer: pass
 class DensityAnalyzer: pass
+
+# =========================================================================
+# NEW ANALYZER: INTERNAL MSD (MULTIPROCESSING + VECTORIZED COM + FFT MSD)
+# =========================================================================
+class InternalMSDAnalyzer:
+    def __init__(self, universe, cutoff_space, n_pep, cluster_calc):
+        self.u = universe
+        self.cutoff_space = cutoff_space
+        self.n_pep = n_pep
+        self.cluster_calc = cluster_calc
+
+    @staticmethod
+    def _compute_msd_fft(coords_nm):
+        """
+        Fast O(T log T) MSD calculation along axis 0 (time) using FFT autocorrelation.
+        coords_nm shape: (n_frames, n_mols, 3)
+        """
+        n_frames = coords_nm.shape[0]
+        D = np.square(coords_nm).sum(axis=-1)
+        D = np.append(D, np.zeros((1, coords_nm.shape[1])), axis=0)
+
+        n_fft = 1 << (2 * n_frames - 1).bit_length()
+        F = np.fft.rfft(coords_nm, n=n_fft, axis=0)
+        S2 = np.fft.irfft(F * np.conj(F), n=n_fft, axis=0)[:n_frames].sum(axis=-1)
+        Q = 2.0 * D.sum(axis=0)
+        S1 = np.zeros((n_frames, coords_nm.shape[1]), dtype=np.float64)
+
+        for m in range(n_frames):
+            Q -= (D[m - 1] if m > 0 else 0.0) + D[n_frames - m]
+            S1[m] = Q / (n_frames - m)
+
+        norm = np.arange(n_frames, 0, -1)[:, None]
+        msd_per_mol = S1 - 2.0 * (S2 / norm)
+        return np.mean(msd_per_mol, axis=1)
+
+    def calculate_internal_msd(self, peptide_group, xtc_file, gro_file, select_str="protein",
+                               b=0.0, e=-1.0, dt=0.0, residence_threshold=0.90,
+                               target_seqs=None, n_threads=4):
+        residues = peptide_group.residues
+        num_residues = len(residues)
+        num_mols = num_residues // self.n_pep
+
+        mol_sequences = [
+            "-".join(residues[m * self.n_pep : (m + 1) * self.n_pep].resnames).upper()
+            for m in range(num_mols)
+        ]
+        unique_seqs = list(dict.fromkeys(mol_sequences))
+
+        print(f"\n[+] Scanning trajectory to identify target frames for Internal MSD...")
+        self.u.trajectory.rewind()
+        target_frames = []
+        times = []
+        next_time = b
+
+        for ts in self.u.trajectory:
+            if ts is None: continue
+            if ts.time < b - 0.001: continue
+            if e >= 0 and ts.time > e + 0.001: break
+            if dt > 0 and ts.time < next_time - 0.001: continue
+
+            target_frames.append(ts.frame)
+            times.append(ts.time)
+            if dt > 0: next_time += dt
+
+        n_frames = len(target_frames)
+        if n_frames < 10:
+            print("[-] Error: Not enough frames (<10) in the selected range to compute Internal MSD.")
+            return None, None
+
+        print(f"[i] Detected peptide species in system : {', '.join(unique_seqs)}")
+        print(f"[i] Found {n_frames} frames. Launching {n_threads} parallel processes (Vectorized + FFT)...")
+
+        chunks = [c for c in np.array_split(target_frames, n_threads) if len(c) > 0]
+        masses_arr = self.u.atoms.masses.copy()
+        tasks = [
+            (gro_file, xtc_file, select_str, self.cutoff_space, self.n_pep, list(chunk), masses_arr)
+            for chunk in chunks
+        ]
+
+        with multiprocessing.Pool(processes=len(tasks)) as pool:
+            results = pool.map(_imsd_worker_task, tasks)
+
+        all_rel_coms = np.concatenate([r[0] for r in results], axis=0)
+        all_in_cluster = np.concatenate([r[1] for r in results], axis=0)
+
+        selected_seqs = [s.upper().strip() for s in target_seqs] if target_seqs else unique_seqs
+        residence_frac = np.sum(all_in_cluster, axis=0) / float(n_frames)
+        all_coords_nm = all_rel_coms / 10.0
+
+        max_lag = n_frames // 2
+        dt_ps = (times[-1] - times[0]) / (n_frames - 1)
+        lag_times_ps = np.arange(1, max_lag) * dt_ps
+
+        results_dict = {}
+        for seq in selected_seqs:
+            resident_mols = [
+                m for m in range(num_mols)
+                if mol_sequences[m] == seq and residence_frac[m] >= residence_threshold
+            ]
+
+            if len(resident_mols) == 0:
+                print(f"[!] Warning: Species '{seq}' has 0 molecules meeting {residence_threshold*100:.0f}% residence. Skipping.")
+                continue
+
+            resident_mols = np.array(resident_mols, dtype=int)
+            coords_seq = all_coords_nm[:, resident_mols, :]
+            msd_full = self._compute_msd_fft(coords_seq)
+            msd_values_nm2 = msd_full[1:max_lag]
+
+            results_dict[seq] = (msd_values_nm2, len(resident_mols))
+            print(f"[✔] Computed Internal MSD (FFT) for {seq}: {len(resident_mols)} resident molecules.")
+
+        if not results_dict:
+            print("[-] Error: No resident molecules found for any target species.")
+            return None, None
+
+        return lag_times_ps, results_dict
+
+    def export_and_plot_imsd(self, lag_times_ps, results_dict, base_output_file, fit_range_ns=(5.0, 30.0)):
+        import matplotlib.pyplot as plt
+
+        lag_times_ns = lag_times_ps / 1000.0
+        fit_min_ns, fit_max_ns = fit_range_ns
+
+        fit_mask = (lag_times_ns >= fit_min_ns) & (lag_times_ns <= fit_max_ns)
+        if np.sum(fit_mask) < 2:
+            end_idx = max(2, len(lag_times_ns) // 10)
+            fit_mask = np.zeros_like(lag_times_ns, dtype=bool)
+            fit_mask[:end_idx] = True
+            fit_min_ns, fit_max_ns = lag_times_ns[0], lag_times_ns[end_idx - 1]
+
+        print("\n========================================================")
+        print("           INTERNAL MSD & DIFFUSION RESULTS             ")
+        print("========================================================")
+        print(f" Linear Fit Window      : {fit_min_ns:.2f} - {fit_max_ns:.2f} ns")
+
+        fit_summary = {}
+        is_multi = len(results_dict) > 1
+        base_name, ext = os.path.splitext(base_output_file)
+        if not ext:
+            ext = ".xvg"
+
+        for seq, (msd_values_nm2, n_resident) in results_dict.items():
+            slope, intercept = np.polyfit(lag_times_ns[fit_mask], msd_values_nm2[fit_mask], 1)
+            D_internal = max(0.0, slope / 6.0)
+            fit_summary[seq] = (slope, intercept, D_internal, n_resident)
+
+            print(f" [{seq}] Resident Mols : {n_resident}")
+            print(f" 👉 [{seq}] Internal D  : {D_internal:.6f} nm^2/ns ({D_internal * 1e-5:.6e} cm^2/s)")
+            print("--------------------------------------------------------")
+
+            out_xvg = f"{base_name}_{seq}{ext}" if is_multi else f"{base_name}{ext}"
+            with open(out_xvg, 'w') as f:
+                f.write(f"# Internal Mean Squared Displacement (Cluster COM-Subtracted) - {seq}\n")
+                f.write(f"# Resident Molecules: {n_resident}\n")
+                f.write(f"# Fit Window (ns): {fit_min_ns:.2f} to {fit_max_ns:.2f}\n")
+                f.write(f"# D_internal = {D_internal:.6f} nm^2/ns ({D_internal * 1e-5:.6e} cm^2/s)\n")
+                f.write(f'@    title "Internal MSD ({seq})"\n')
+                f.write('@    xaxis  label "Lag Time, \\xt\\f{} (ps)"\n')
+                f.write('@    yaxis  label "Internal MSD (nm\\S2\\N)"\n')
+                f.write('@TYPE xy\n')
+                for t_ps, msd in zip(lag_times_ps, msd_values_nm2):
+                    f.write(f"{t_ps:12.3f} {msd:12.6f}\n")
+            print(f"[✔] Exported XVG file: {out_xvg}")
+
+        print("========================================================\n")
+
+        while True:
+            ans = input("Do you want to plot and save the Internal MSD curve(s)? (yes/no): ").lower().strip()
+            if ans in ['yes', 'y']:
+                plt.figure(figsize=(8.5, 6))
+                colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#9467bd', '#8c564b']
+
+                for idx, (seq, (msd_values_nm2, _)) in enumerate(results_dict.items()):
+                    c = colors[idx % len(colors)]
+                    slope, intercept, D_internal, n_res = fit_summary[seq]
+                    plt.plot(lag_times_ns, msd_values_nm2, color=c, linewidth=2.5,
+                             label=f'{seq} (N={n_res}): $D_{{int}}$ = {D_internal:.5f} nm$^2$/ns')
+                    
+                    t_fit = lag_times_ns[fit_mask]
+                    plt.plot(t_fit, slope * t_fit + intercept, '--', color=c, alpha=0.8, linewidth=1.8)
+
+                plt.xlabel('Lag Time, $\\tau$ (ns)', fontsize=13, fontweight='bold')
+                plt.ylabel('Internal MSD (nm$^2$)', fontsize=13, fontweight='bold')
+                plt.title('Internal Molecular Mobility (Cluster COM-Subtracted)', fontsize=15, fontweight='bold')
+                plt.grid(True, linestyle='--', alpha=0.6)
+                plt.legend(fontsize=11)
+                plt.tight_layout()
+
+                img_file = f"{base_name}.png"
+                plt.savefig(img_file, dpi=300)
+                print(f"[✔] Saved Internal MSD plot to: {img_file}")
+                plt.show()
+                break
+            elif ans in ['no', 'n']:
+                break
+            else:
+                print("Please type 'yes' or 'no'.")
+
+            
 
 def write_xvg(filename, title, y_label, time_data, value_data, legends=None, is_liquidity=False):
     if filename is None: return
@@ -468,7 +744,6 @@ class PDFAnalyzer:
         protein_res = protein_atoms.residues
         num_mols = len(protein_res) // self.n_pep
         
-        # Automatically identify unique peptide sequences in the system
         unique_peptides = {}
         for i in range(num_mols):
             start_idx = i * self.n_pep
@@ -482,17 +757,12 @@ class PDFAnalyzer:
         for seq, start_indices in unique_peptides.items():
             seq_str = "-".join(seq)
             
-            # Iterate through each residue in the sequence (Position 1, 2, 3...)
             for pos_idx, resname in enumerate(seq):
-                pos = pos_idx + 1 # 1-indexed position (1, 2, 3...)
-                
-                # Get list of atoms in this residue 
-                # (Only need the first molecule of this sequence as a template)
+                pos = pos_idx + 1
                 sample_start_idx = start_indices[0]
                 sample_res = protein_res[sample_start_idx + pos_idx]
                 atom_names = list(dict.fromkeys(sample_res.atoms.names))
                 
-                # Generate menu options for each specific atom
                 for atom_name in atom_names:
                     pos_resindices = [start + pos_idx for start in start_indices]
                     pos_residx_str = " ".join(map(str, pos_resindices))
@@ -544,7 +814,6 @@ class PDFAnalyzer:
         num_mols = len(self.u.select_atoms("protein").residues) // self.n_pep
         if num_mols == 0: num_mols = 1
         
-        # CẤP ID PHÂN TỬ ĐỘC LẬP: Tránh lỗi gộp nhầm Nước vào Peptide
         protein_resnames = np.unique(self.u.select_atoms("protein").resnames)
         
         is_prot_a = np.isin(group_a.resnames, protein_resnames)
@@ -593,7 +862,6 @@ class PDFAnalyzer:
             
             if mode == 'contact':
                 cutoff_A = self.cutoff_space * 10.0
-                # VẬT LÝ BÀI BÁO: Đo Atom-Atom (Đếm toàn bộ hạt chạm nhau)
                 pairs = capped_distance(group_a.positions, group_b.positions, max_cutoff=cutoff_A, box=self.u.dimensions, return_distances=False)
                 if len(pairs) > 0:
                     mol_a_pairs = mol_ids_a[pairs[:, 0]]
@@ -607,8 +875,6 @@ class PDFAnalyzer:
                 else: 
                     total_contacts = 0
                     
-                # CHUẨN HÓA MẬT ĐỘ TÁC GIẢ TANG: Chia cho TỔNG số lượng hạt của Group A (len(group_a))
-                # Điều này trả về chính xác số lượt tiếp xúc trên MỖI HẠT của Group A
                 if len(group_a) > 0:
                     metric_values.append(total_contacts / len(group_a))
                 else:
@@ -675,7 +941,6 @@ class PDFAnalyzer:
         x_axis = np.linspace(x_min, x_max, 1000)
         smooth_pdf_values = kde(x_axis)
 
-        # Chuyển đổi thành Xác suất trên Bin chuẩn
         if mode == 'distance':
             bin_width = 0.05
             smooth_pdf_values = smooth_pdf_values * bin_width
@@ -772,47 +1037,40 @@ class FESAnalyzer:
         import numpy as np
 
         if len(d_data) < 10:
-            print("[-] Quá ít điểm dữ liệu (<10) để xây dựng Cảnh quan năng lượng.")
+            print("[-] Too few data points (<10) to construct Free Energy Surface.")
             return
 
         is_pipi = True if np.max(angle_data) <= 90.5 else False
         min_d, max_d = 0.3, 1.2
         max_angle = 90.0 if is_pipi else 180.0
 
-        print(f"[+] Đang tính toán PMF (Potential of Mean Force) chuẩn nhiệt động học cho {len(d_data)} cặp tương tác...")
+        print(f"[+] Computing thermodynamic PMF (Potential of Mean Force) for {len(d_data)} pairs...")
 
-        # 1. SỬ DỤNG 2D HISTOGRAM (Phản ánh Tần suất tuyệt đối, không chuẩn hóa ngầm kiểu KDE)
         bins_d = 60
         bins_a = 60
         H, d_edges, a_edges = np.histogram2d(d_data, angle_data, 
                                              bins=[bins_d, bins_a], 
                                              range=[[min_d, max_d], [0, max_angle]])
         
-        # Ngăn lỗi chia cho 0 hoặc log(0)
         H = np.where(H == 0, 1e-10, H)
 
-        # 2. THIẾT LẬP TRẠNG THÁI THAM CHIẾU (Unbound / Bulk State = 0 kcal/mol)
-        # Tính tần suất trung bình khi các hạt ở xa nhau (d >= 1.0 nm)
         idx_ref = np.where(d_edges >= 1.0)[0][:-1]
         if len(idx_ref) > 0:
             H_ref = np.mean(H[idx_ref, :])
         else:
             H_ref = 1.0
-        H_ref = max(H_ref, 1e-5) # Đảm bảo tham chiếu không quá nhỏ
+        H_ref = max(H_ref, 1e-5)
 
-        # 3. TÍNH NĂNG LƯỢNG TỰ DO (PMF) theo chuẩn Boltzmann: Delta G = -RT ln(P / P_bulk)
-        R = 1.987e-3  # kcal/(mol.K)
+        R = 1.987e-3
         F = -R * T * np.log(H / H_ref)
 
-        # Tạo lưới tọa độ tâm cho các bin để vẽ
         d_centers = (d_edges[:-1] + d_edges[1:]) / 2
         a_centers = (a_edges[:-1] + a_edges[1:]) / 2
         D_grid, A_grid = np.meshgrid(d_centers, a_centers, indexing='ij')
 
-        # Ghi file .xvg
         with open(output_file, 'w') as f:
             f.write(f"# Free Energy Surface (PMF) - {title_desc}\n")
-            f.write(f"# Cấu hình: Bulk Reference (d>=1.0 nm) = 0 kcal/mol\n")
+            f.write(f"# Reference: Bulk Reference (d>=1.0 nm) = 0 kcal/mol\n")
             f.write(f"# Column 1: Distance (nm)\n")
             f.write(f"# Column 2: Angle (degree)\n")
             f.write(f"# Column 3: Free Energy (kcal/mol)\n")
@@ -825,21 +1083,17 @@ class FESAnalyzer:
                     f.write(f"{D_grid[i, j]:12.5f} {A_grid[i, j]:12.5f} {F[i, j]:12.6f}\n")
                 f.write("\n")
                 
-        print(f"[✔] Đã xuất ma trận FES chuẩn ra file: {output_file}")
+        print(f"[✔] Exported standard FES matrix to file: {output_file}")
 
         while True:
-            ans = input("\nBạn có muốn vẽ và lưu bản đồ Contourf (FES) không? (yes/no): ").lower()
+            ans = input("\nDo you want to plot and save the Contourf (FES) map? (yes/no): ").lower()
             if ans in ['yes', 'y']:
-                # THIẾT LẬP ĐỒ HỌA CHUẨN BÀI BÁO (Publication Quality)
                 plt.rcParams["font.family"] = "sans-serif"
                 plt.rcParams["font.sans-serif"] = ["Arial"]
                 fig, ax = plt.subplots(figsize=(8, 6))
                 
-                # Cố định thang màu từ -5 đến 1.5 để dễ dàng so sánh giữa các hệ hộp hoặc nồng độ khác nhau
                 vmin_val = -5.0
                 vmax_val = 1.5
-                
-                # Giới hạn giá trị F để đồ thị không bị nhiễu màu
                 F_plot = np.clip(F, vmin_val, vmax_val)
 
                 contour = ax.contourf(D_grid, A_grid, F_plot, levels=60, cmap='jet_r', 
@@ -863,10 +1117,10 @@ class FESAnalyzer:
                 plt.tight_layout()
                 img_file = output_file.replace('.xvg', '.png')
                 plt.savefig(img_file, dpi=300)
-                print(f"[✔] Đã lưu ảnh FES chuẩn: {img_file}")
+                print(f"[✔] Saved standard FES image: {img_file}")
                 plt.show()
                 break
             elif ans in ['no', 'n']:
                 break
             else:
-                print("Vui lòng nhập 'yes' hoặc 'no'.")
+                print("Please enter 'yes' or 'no'.")

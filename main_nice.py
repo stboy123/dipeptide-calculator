@@ -12,7 +12,7 @@ try:
     from algorithms import (
         GromacsProcessor, ClusteringAnalyzer, 
         OrientationalOrderAnalyzer, ShapeAnisotropyAnalyzer, PDFAnalyzer, FESAnalyzer,
-        write_xvg, sync_masses_from_tpr
+        InternalMSDAnalyzer, write_xvg, sync_masses_from_tpr
     )
 except ImportError as e:
     print(f"[-] Error: {e}")
@@ -67,6 +67,11 @@ def parse_arguments():
     group_stats.add_argument('-fes', type=str, default=None, help='Output Free Energy Surface FES(d,theta) = -RT ln[P(d,theta)] (.xvg)')
     group_stats.add_argument('-fes_temp', type=float, default=300.0, help='Temperature (K) for FES calculation (Default: 300)')
     
+    group_stats.add_argument('-imsd', type=str, default=None, help='Output Internal MSD (Cluster COM-subtracted) (.xvg)')
+    group_stats.add_argument('-imsd_target', type=str, nargs='+', default=None, help='Target sequence(s) in mixtures, e.g., PHE-PHE GLN-TRP (Default: auto-compute all species)')
+    group_stats.add_argument('-imsd_res', type=float, default=0.90, help='Minimum fraction of frames a molecule must stay in the cluster to be included in Internal MSD (Default: 0.90)')
+    group_stats.add_argument('-imsd_fit', type=float, nargs=2, default=[5.0, 30.0], metavar=('T_START_NS', 'T_END_NS'), help='Lag time window (ns) for linear fit of Internal D (Default: 5.0 30.0)')
+
     group_stats.add_argument('-comp', type=str, default=None, help='Output co-assembly composition (GF/QW ratio)')
     group_stats.add_argument('-molnumber', type=str, default=None, help='Output total molecules within all valid clusters')
     group_stats.add_argument('-liquidity', type=str, default=None, help='Output liquidity and fraction of preservation')
@@ -131,7 +136,8 @@ def main():
         # =========================================================
         print("\n[+] Calculating average system volume over the trajectory...")
         v_nm3_list = []
-        for ts in u.trajectory:
+        vol_stride = max(1, len(u.trajectory) // 200)
+        for ts in u.trajectory[::vol_stride]:
             box = ts.dimensions[:3]
             v_nm3_list.append((box[0] / 10.0) * (box[1] / 10.0) * (box[2] / 10.0))
         
@@ -173,6 +179,7 @@ def main():
     cluster_calc = ClusteringAnalyzer(args.cutoff_space, args.n_pep)
     pdf_analyzer = PDFAnalyzer(u, args.cutoff_space, args.n_pep)
     fes_analyzer = FESAnalyzer(u, args.cutoff_space, args.n_pep) if args.fes else None
+    imsd_analyzer = InternalMSDAnalyzer(u, args.cutoff_space, args.n_pep, cluster_calc) if args.imsd else None
     
     times, cluster_counts, max_sizes, dc_data = [], [], [], []
     comp_data, molnumber_data, liquidity_data, density_data = [], [], [], []
@@ -326,37 +333,22 @@ def main():
                             agg_res_indices_largest.append(m * args.n_pep + i)
                     largest_cluster_atoms = residues[agg_res_indices_largest].atoms
                     box_dims = u.dimensions[:3]
-                    # 1. Áp dụng Thuật toán Max-Gap: Tìm khoảng trống lớn nhất dọc theo từng trục tọa độ
+                    
                     pos = largest_cluster_atoms.positions % box_dims
                     shifts = np.zeros(3)
 
                     for idx in range(3):
                         L = box_dims[idx]
                         coords = np.sort(pos[:, idx])
-                        
-                        # Tính khoảng cách giữa các hạt liền kề, bao gồm cả khoảng cắt ngang qua rìa (PBC wrap gap)
                         gaps = np.append(np.diff(coords), coords[0] + L - coords[-1])
-                        
-                        # Vị trí cắt ngay trước khoảng trống lớn nhất
                         split_point = coords[np.argmax(gaps)]
-                        
-                        # Tính khoảng dời cần thiết để đẩy "khoảng trống" ra rìa hộp
                         shifts[idx] = L - split_point - 0.001
 
-                    # 2. Dịch chuyển toàn bộ hệ thống để đảm bảo cụm phân tử được nối liền mạch
                     u.atoms.positions = (u.atoms.positions + shifts) % box_dims
-
-                    # Cập nhật lại tọa độ mới sau khi dời
                     largest_cluster_atoms = residues[agg_res_indices_largest].atoms
-
-                    # 3. Tính toán Khối tâm (COG) tĩnh không cần PBC và căn cụm chính xác vào tâm hộp
                     cluster_com = largest_cluster_atoms.center_of_geometry(pbc=False)
                     u.atoms.translate((box_dims / 2.0) - cluster_com)
-                    
-                    # 4. Gói hệ thống lại vào trong hộp mô phỏng
                     u.atoms.positions = u.atoms.positions % box_dims
-                    
-                
                     
                     valid_clusters_atoms = None
                     if qualified_clusters_mols:
@@ -446,6 +438,45 @@ def main():
         if ap_result:
             ap_times, ap_values = ap_result
             write_xvg(args.ap, "Aggregation Propensity (AP)", "AP = SASA_initial / SASA_t", ap_times, ap_values)
+
+    # =========================================================
+    # NEW: INTERNAL MSD (CLUSTER COM-SUBTRACTED, MULTI-PROCESSING)
+    # =========================================================
+    if hasattr(args, 'imsd') and args.imsd and imsd_analyzer:
+        print(f"\n[+] Preparing for Internal MSD analysis...")
+        try:
+            max_threads = multiprocessing.cpu_count()
+            default_threads = 4 if max_threads >= 4 else max_threads
+
+            print("\n========================================================")
+            print("     CPU THREAD CONFIGURATION FOR INTERNAL MSD          ")
+            print("========================================================")
+            print(f"[+] System detected {max_threads} available CPU threads.")
+            thread_input = input(f"[-] Enter the number of CPU threads to use for Internal MSD (1-{max_threads}) [Press Enter for Default: {default_threads}]: ").strip()
+
+            if thread_input.isdigit():
+                n_threads_imsd = int(thread_input)
+                if n_threads_imsd < 1: n_threads_imsd = 1
+                if n_threads_imsd > max_threads: n_threads_imsd = max_threads
+            else:
+                n_threads_imsd = default_threads
+
+            print(f"[✔] Successfully set to use {n_threads_imsd} CPU threads for Internal MSD.")
+            print("========================================================\n")
+
+            lag_times_ps, results_dict = imsd_analyzer.calculate_internal_msd(
+                peptide_group, xtc_file=final_xtc, gro_file=args.gro, select_str=args.select,
+                b=args.b, e=args.e, dt=args.dt,
+                residence_threshold=args.imsd_res, target_seqs=args.imsd_target,
+                n_threads=n_threads_imsd
+            )
+            if lag_times_ps is not None and results_dict:
+                imsd_analyzer.export_and_plot_imsd(
+                    lag_times_ps, results_dict,
+                    base_output_file=args.imsd, fit_range_ns=tuple(args.imsd_fit)
+                )
+        except Exception as e:
+            print(f"[-] Error during Internal MSD analysis: {e}")
 
     # =========================================================
     # 11. CALCULATE PDF OF METRICS
